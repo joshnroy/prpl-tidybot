@@ -14,6 +14,19 @@ lets agents written against a kinder simulator drive the real environment
 > read the code you are about to call and **check with a human who is standing by the
 > robot, hand on the e-stop**. Run it first in `mode=fake` and then `mode=sim`.
 
+> [!WARNING]
+> **The skills are overfit to our objects and will likely need generalizing.** They
+> were tuned on one 5 cm blue cube, one cardboard bin and one red-labelled bottle
+> (`+object=bottle`):
+> - the cube's silhouette fit and its upright test;
+> - the bin's colour/saturation mask and box size;
+> - the gripper's "held" band (`grasp_min`/`grasp_max`, measured on the cube);
+> - the grasp heights and pad clearances;
+> - the toss parameters' safe box.
+>
+> A different object, bin or floor will probably need new perception and new
+> grasp/toss numbers, not just a config tweak.
+
 The pick-and-toss skills are a library to build on. You do not need hitl-pmp or any
 practice/learning framework to use them.
 
@@ -30,27 +43,28 @@ practice/learning framework to use them.
 **Closed loop** means the skill corrects its motion from measurements while it runs.
 **Open loop** means it executes a plan made from one look and checks only the outcome.
 
-| Skill | What it does | Open / closed loop | Arm controller |
-| --- | --- | --- | --- |
-| `observe()` | One ceiling-camera round: robot, bin, cube, `holding`, `can_pick` | n/a (sensing only) | none |
-| `pick()` | Top-down grasp of the cube, off the floor or out of the bin; ends in the carry pose | **Closed loop**, except the last few cm. It re-localizes the cube at the standoff, then servoes laterally on the wrist camera at the hover. The descent is blind (the camera cannot see the cube that close): the compliant controller corrects it from the measured error, and the angular controller trusts the onboard position loop with no outer correction. The grasp is checked from the gripper reading, and a miss is retried | `arm_controller` (see below) |
-| `toss(standoff, speed, release_ms, direction)` | Drive to a pose facing the bin, wind up, swing, release, retract, look where the cube landed | **Open loop.** The swing is a pre-planned 1 kHz trajectory with a release at a fixed cycle, and the landing is only observed afterwards. The drive to the toss pose is closed loop on the base's map pose | wind-up **angular**; swing is a 1 kHz position trajectory (neither controller); retract **compliant** |
-| `dump_bin()` | Grasp the bin's near rim, lift, turn, tip it out, put it back, let go | **Open loop** waypoints from one look, with one check: the gripper reading on the rim, before lifting | `arm_controller` |
-| `place(x, y)` (in-process only) | Carry the held cube to (x, y) and set it down | **Open loop** from one look (no wrist servo); the descent is corrected like `pick()` under compliant | `arm_controller` |
-| `retract()`, `go_home()` | Fold the arm; `go_home` also drives to the home pose | Closed loop in joint space and on the base pose, with no perception | **compliant** |
-| `open_gripper()` | Open the gripper where the arm is | Waits until the gripper reading stops changing | **compliant** (arm held in place) |
-| `stop()` | Halt arm and base; the skill in progress raises | n/a | the onboard controller's Stop |
-| `can_pick()`, `can_dump_bin()` | Dry runs; nothing moves | n/a | none |
+| Skill | What it does | Open / closed loop | Visual servoing? | Arm controller |
+| --- | --- | --- | --- | --- |
+| `observe()` | One ceiling-camera round: robot, bin, cube, `holding`, `can_pick` | n/a (sensing only) | No (ceiling cameras, one look) | none |
+| `pick()` | Top-down grasp of the cube, off the floor or out of the bin; ends in the carry pose | **Closed loop**, except the last few cm. It re-localizes the cube at the standoff, then servoes laterally on the wrist camera at the hover. The descent is blind (the camera cannot see the cube that close): the compliant controller corrects it from the measured error, and the non-compliant controller trusts the onboard position loop with no outer correction. The grasp is checked from the gripper reading, and a miss is retried | **Yes, the only one.** At the hover it servoes laterally on the wrist camera; the descent is not servoed. The bottle variant also uses the wrist camera for neck and hold checks (checks, not servoing) | `arm_controller` (see below) |
+| `toss(standoff, speed, release_ms, direction)` | Drive to a pose facing the bin, wind up, swing, release, retract, look where the cube landed | **Open loop.** The swing is a pre-planned 1 kHz trajectory with a release at a fixed cycle, and the landing is only observed afterwards. The drive to the toss pose is closed loop on the base's map pose | No (ceiling cameras before and after) | wind-up **non-compliant**; swing is a 1 kHz position trajectory (neither controller); retract **compliant** |
+| `dump_bin()` | Grasp the bin's near rim, lift, turn, tip it out, put it back, let go | **Open loop** waypoints from one look, with one check: the gripper reading on the rim, before lifting | No | `arm_controller` |
+| `place(x, y)` (in-process only) | Carry the held cube to (x, y) and set it down | **Open loop** from one look (no wrist servo); the descent is corrected like `pick()` under compliant | No | `arm_controller` |
+| `retract()`, `go_home()` | Fold the arm; `go_home` also drives to the home pose | Closed loop in joint space and on the base pose, with no perception | No | **compliant** |
+| `open_gripper()` | Open the gripper where the arm is | Waits until the gripper reading stops changing | No | **compliant** (arm held in place) |
+| `stop()` | Halt arm and base; the skill in progress raises | n/a | No | the onboard controller's Stop |
+| `can_pick()`, `can_dump_bin()` | Dry runs; nothing moves | n/a | No | none |
 
 **The two arm controllers:**
 
-- **angular** is Kortex's onboard position controller (`move_angular`). It is stiff,
+- **non-compliant** is Kortex's onboard position controller (`move_angular`; the
+  config value is `angular`). It is stiff,
   lands within about 0.1°, and runs with our torque loop *released*.
 - **compliant** is our 1 kHz torque loop (`JointCompliantController`), fed by streamed
   joint targets (`execute_action`). It is soft and settles a few degrees short.
 
 `pick.top_down.arm_controller` chooses the controller for `pick`, `dump_bin` and
-`place`, and the default differs by entry point: **angular** under
+`place`, and the default differs by entry point: **non-compliant** (`angular`) under
 [`conf/skill_server.yaml`](conf/skill_server.yaml), **compliant** under
 [`conf/toss_cycles.yaml`](conf/toss_cycles.yaml) and in the code. The base is not
 affected by this setting: it always drives under its own 10 Hz loop, closed on the map
@@ -71,7 +85,7 @@ Everything below is in `src/prpl_tidybot/`. Cite symbols, not line numbers.
   (`top_down_joint_targets`). It is a port of Jimmy Wu's TidyBot `pick_object`. In
   [`robot_skills.py`](src/prpl_tidybot/robot_skills.py), `plan_pick` is the dry run,
   `InBinPick` handles the out-of-bin variant (approach over the rim, wall clearance),
-  and `_grasp_at` runs the motion through a `_Mover`: `_AngularMover` or
+  and `_grasp_at` runs the motion through a `_Mover`: `_AngularMover` (non-compliant) or
   `_CompliantMover`, the latter with the corrected descent. `_build_lateral_servo`
   builds the wrist-camera servo.
 - **Toss.** [`toss.py`](src/prpl_tidybot/toss.py) holds the throw itself:
@@ -143,9 +157,10 @@ if obs["can_pick"]["feasible"]:
   `toss_cycles.yaml`, `skill_server.yaml`, `conf/lab`, the calibration files) before
   trusting the localizer or any toss pose anywhere else.
 - **The two entry points pick different controllers.** `skill_server.yaml` picks with
-  **angular**, while `toss_cycles.yaml` and the code default use **compliant**. The
+  **non-compliant** (`angular`), while `toss_cycles.yaml` and the code default use
+  **compliant**. The
   same `pick()` therefore moves differently depending on how it was launched.
-- **Joint readings freeze under the angular controller.** While the torque loop is
+- **Joint readings freeze under the non-compliant controller.** While the torque loop is
   released, the arm server's joint reading is frozen at the moment of release. Seed IK
   from the mover's own record, not from `get_arm_state()`. In run 10, an IK seeded
   from the frozen reading flipped branch.
