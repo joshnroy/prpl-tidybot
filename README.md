@@ -14,36 +14,102 @@ lets agents written against a kinder simulator drive the real environment
 > read the code you are about to call and **check with a human who is standing by the
 > robot, hand on the e-stop**. Run it first in `mode=fake` and then `mode=sim`.
 
-The pick-and-toss skills are a library to build on: call them one at a time from your
-own code. You do not need hitl-pmp or any practice/learning framework.
+The pick-and-toss skills are a library to build on. You do not need hitl-pmp or any
+practice/learning framework to use them.
 
-**Where to look**
+**Videos** (real robot, 2026-11-13):
 
-- [`src/prpl_tidybot/skill_server.py`](src/prpl_tidybot/skill_server.py) is the only
-  implementation of the skills, and its module docstring is the API contract.
-  [`TossingSkills`](src/prpl_tidybot/skill_server.py) runs them in-process;
-  [`TossingRobotClient`](src/prpl_tidybot/skill_server.py) calls the same skills over
-  RPC from another machine.
-- [`scripts/skill_server.py`](scripts/skill_server.py) and
-  [`conf/skill_server.yaml`](conf/skill_server.yaml): the server.
-- [`scripts/toss_cycles.py`](scripts/toss_cycles.py) and
-  [`conf/toss_cycles.yaml`](conf/toss_cycles.yaml): pick → drive → toss in a fixed
-  loop. It is the simplest end-to-end example.
-- The building blocks are [`robot_skills.py`](src/prpl_tidybot/robot_skills.py),
-  [`top_down_pick.py`](src/prpl_tidybot/top_down_pick.py),
-  [`toss.py`](src/prpl_tidybot/toss.py),
-  [`aimed_toss.py`](src/prpl_tidybot/aimed_toss.py) and
-  [`bin_pour.py`](src/prpl_tidybot/bin_pour.py).
-- Robot bring-up (power, networking, the arm and base servers) is in
+- [One pick-and-toss cycle from the ceiling cameras](docs/videos/pick-and-toss-ceiling.mp4)
+  (85 s): `observe()` → `pick()` → drive → `toss()` into the far-side bin → retract.
+  The banner shows each skill call.
+- [The same pick from the wrist camera](docs/videos/pick-wrist-camera.mp4) (15 s):
+  hover, align with the wrist camera, descend, close.
+
+### Skills at a glance
+
+**Closed loop** means the skill corrects its motion from measurements while it runs.
+**Open loop** means it executes a plan made from one look and checks only the outcome.
+
+| Skill | What it does | Open / closed loop | Arm controller |
+| --- | --- | --- | --- |
+| `observe()` | One ceiling-camera round: robot, bin, cube, `holding`, `can_pick` | n/a (sensing only) | none |
+| `pick()` | Top-down grasp of the cube, off the floor or out of the bin; ends in the carry pose | **Closed loop**, except the last few cm. It re-localizes the cube at the standoff, then servoes laterally on the wrist camera at the hover. The descent is blind (the camera cannot see the cube that close): the compliant controller corrects it from the measured error, and the angular controller trusts the onboard position loop with no outer correction. The grasp is checked from the gripper reading, and a miss is retried | `arm_controller` (see below) |
+| `toss(standoff, speed, release_ms, direction)` | Drive to a pose facing the bin, wind up, swing, release, retract, look where the cube landed | **Open loop.** The swing is a pre-planned 1 kHz trajectory with a release at a fixed cycle, and the landing is only observed afterwards. The drive to the toss pose is closed loop on the base's map pose | wind-up **angular**; swing is a 1 kHz position trajectory (neither controller); retract **compliant** |
+| `dump_bin()` | Grasp the bin's near rim, lift, turn, tip it out, put it back, let go | **Open loop** waypoints from one look, with one check: the gripper reading on the rim, before lifting | `arm_controller` |
+| `place(x, y)` (in-process only) | Carry the held cube to (x, y) and set it down | **Open loop** from one look (no wrist servo); the descent is corrected like `pick()` under compliant | `arm_controller` |
+| `retract()`, `go_home()` | Fold the arm; `go_home` also drives to the home pose | Closed loop in joint space and on the base pose, with no perception | **compliant** |
+| `open_gripper()` | Open the gripper where the arm is | Waits until the gripper reading stops changing | **compliant** (arm held in place) |
+| `stop()` | Halt arm and base; the skill in progress raises | n/a | the onboard controller's Stop |
+| `can_pick()`, `can_dump_bin()` | Dry runs; nothing moves | n/a | none |
+
+**The two arm controllers:**
+
+- **angular** is Kortex's onboard position controller (`move_angular`). It is stiff,
+  lands within about 0.1°, and runs with our torque loop *released*.
+- **compliant** is our 1 kHz torque loop (`JointCompliantController`), fed by streamed
+  joint targets (`execute_action`). It is soft and settles a few degrees short.
+
+`pick.top_down.arm_controller` chooses the controller for `pick`, `dump_bin` and
+`place`, and the default differs by entry point: **angular** under
+[`conf/skill_server.yaml`](conf/skill_server.yaml), **compliant** under
+[`conf/toss_cycles.yaml`](conf/toss_cycles.yaml) and in the code. The base is not
+affected by this setting: it always drives under its own 10 Hz loop, closed on the map
+pose from the ceiling markers.
+
+### 1. Skill implementations (for porting into other projects)
+
+Everything below is in `src/prpl_tidybot/`. Cite symbols, not line numbers.
+
+- **Perception.** The ceiling cameras localize the robot (markers on the base), the bin
+  ([`bin_localizer.py`](src/prpl_tidybot/bin_localizer.py): a colour-mask box fit) and
+  the cube ([`cube_localizer.py`](src/prpl_tidybot/cube_localizer.py): a silhouette fit,
+  whose IoU also decides `cube_upright`). The wrist camera
+  ([`visual_servo/top_down_cube.py`](src/prpl_tidybot/visual_servo/top_down_cube.py))
+  is used only for the pick's lateral servo and the hold checks.
+- **Pick.** [`top_down_pick.py`](src/prpl_tidybot/top_down_pick.py) holds the
+  geometry: where the base parks relative to the cube, and the hover and grasp IK
+  (`top_down_joint_targets`). It is a port of Jimmy Wu's TidyBot `pick_object`. In
+  [`robot_skills.py`](src/prpl_tidybot/robot_skills.py), `plan_pick` is the dry run,
+  `InBinPick` handles the out-of-bin variant (approach over the rim, wall clearance),
+  and `_grasp_at` runs the motion through a `_Mover`: `_AngularMover` or
+  `_CompliantMover`, the latter with the corrected descent. `_build_lateral_servo`
+  builds the wrist-camera servo.
+- **Toss.** [`toss.py`](src/prpl_tidybot/toss.py) holds the throw itself:
+  `toss_windup_pose(heading)` and `plan_toss_swing(...)`, a trapezoidal joint
+  trajectory that opens the gripper at cycle `release_ms`. It is a port of Jimmy Wu's
+  `KinovaArm.toss`, and `third_party/arm_server.py`'s `toss` executes it.
+  [`aimed_toss.py`](src/prpl_tidybot/aimed_toss.py) chooses where to stand:
+  `aimed_toss_pose` / `plan_aimed_toss` take the bin, standoff and direction,
+  `RealTossBounds` holds the safe parameter box, and `Workspace` holds the drivable box
+  and barrier.
+- **Dump.** [`bin_pour.py`](src/prpl_tidybot/bin_pour.py) holds the rim-grasp and
+  roll geometry, and `plan_dump` / `_dump_bin` in `robot_skills.py` plan and run it.
+- **Drive.** `_drive_to` in `robot_skills.py` plans a path that respects the workspace
+  (`Workspace.plan_path`) and runs each straight leg with the `Kinematic3DPlanExecutor`
+  from `real_sim/`.
+- **Sim twins.** `mode=sim` ([`sim_robot.py`](src/prpl_tidybot/sim_robot.py)) runs the
+  same skill code against a kinematic TidyBot, with both controllers' velocity and
+  acceleration limits modelled. It is the quickest way to see what a skill commands.
+
+### 2. Server architecture
+
+- [`skill_server.py`](src/prpl_tidybot/skill_server.py) is the only implementation of
+  the skills, and its module docstring is the API contract. `TossingSkills` runs them
+  in-process; `TossingRobotClient` calls the same skills over RPC from another machine.
+- The skill server runs **on the NUC**, next to the base server (port 50000) and the
+  arm server (port 50001), so the time-critical loops stay local: the 10 Hz drive, the
+  streamed arm moves and the 1 kHz toss swing. It serves one RPC call per skill on port
+  50002 through `multiprocessing.managers.BaseManager`, the same mechanism as the arm
+  server, authenticated with `third_party.constants.RPC_AUTHKEY`.
+- There are two entry points over the same `TossingSkills`:
+  - [`scripts/skill_server.py`](scripts/skill_server.py) +
+    [`conf/skill_server.yaml`](conf/skill_server.yaml) serves the skills to a planner
+    on the LAN. It never prompts.
+  - [`scripts/toss_cycles.py`](scripts/toss_cycles.py) +
+    [`conf/toss_cycles.yaml`](conf/toss_cycles.yaml) runs pick → drive → toss in a
+    fixed loop, in-process, asking on stdin before every action in `mode=real`.
+- Robot bring-up (power, networking, starting the arm and base servers) is in
   [`docs/onboarding/onboarding.md`](docs/onboarding/onboarding.md).
-
-**How it works**
-
-The skill server runs **on the NUC**, next to the base server (port 50000) and the arm
-server (port 50001). That keeps every time-critical loop local: the 10 Hz drive, the
-streamed arm moves and the 1 kHz toss swing. It serves one RPC call per skill on port
-50002 through `multiprocessing.managers.BaseManager`, the same mechanism as the arm
-server, authenticated with `third_party.constants.RPC_AUTHKEY`.
 
 ```bash
 python scripts/skill_server.py mode=real   # or mode=fake (no robot), mode=sim (kinematic TidyBot)
@@ -63,54 +129,26 @@ if obs["can_pick"]["feasible"]:
 - **Served skills:** `observe`, `can_pick`, `pick`, `toss`, `can_dump_bin`, `dump_bin`,
   `open_gripper`, `retract`, `go_home` and `stop`. Every reply is a plain dict in the
   **map frame**, in metres and radians.
-- `observe()` reports the robot pose, the cube pose, the bin (pose and size),
-  `holding`, the gripper state, `cube_upright`, `cube_in_bin`, the barrier and a
-  precomputed `can_pick`. It takes one round from the ceiling cameras.
-- `pick()` is a top-down pick of the cube, off the floor or out of the bin. It aligns
-  with the wrist camera before descending.
-- `toss(standoff, speed, release_ms, direction)` drives to a pose `standoff` m from the
-  localized bin, facing it. It then swings at `speed` deg/s, opens the gripper
-  `release_ms` into the swing, retracts, waits for the cube to settle and reports
-  where it landed.
-- `dump_bin()` grasps the bin's near rim, lifts it, tips it out, puts it back and lets
-  go.
-- `can_pick()`, `can_dump_bin()` and `observe()["can_pick"]` are dry runs that move
-  nothing.
-- Every call is logged to `<log dir>/skill_calls.jsonl`. The ceiling cameras film
-  `ceiling.mp4`, labelled with the call in progress, and each pick films a wrist video.
+- **Logging:** every call is logged to `<log dir>/skill_calls.jsonl` (arguments, reply
+  or error, times). Arm joints, gripper and base poses are sampled into
+  `motion.jsonl`. The ceiling cameras film `ceiling.mp4`, with the call in progress
+  stamped on each frame, and each pick films `pick_NNN_wrist.mp4`. The videos above
+  come from exactly these files.
 
-**Which arm controller each skill uses**
-
-The arm has two controllers:
-
-- **angular** is Kortex's onboard position controller (`move_angular`). It is stiff,
-  lands within about 0.1°, and runs with the torque loop *released*.
-- **compliant** is our 1 kHz torque loop (`JointCompliantController`), fed by streamed
-  joint targets (`execute_action`). It is soft and less precise.
-
-`pick.top_down.arm_controller` chooses between them for the precise skills, and each
-entry point sets it differently.
-
-| Skill | Arm motion | Controller |
-| --- | --- | --- |
-| `pick()` | open, above the rim, hover, wrist-camera alignment, descend, close, lift, carry | `arm_controller`: **angular** under `skill_server.yaml`; **compliant** under `toss_cycles.yaml` (and the code's default) |
-| `dump_bin()` | rim grasp, lift, roll, tip, put back, release | `arm_controller`, as for `pick()` |
-| `place(x, y)` (in-process only) | hover, set down, open, lift | `arm_controller`, as for `pick()` |
-| `toss()` / `toss_at()` | move to the wind-up pose | **angular**, always |
-| `toss()` / `toss_at()` | the throw | 1 kHz position-trajectory swing with the torque loop stopped (`run_position_trajectory`). This is neither of the two controllers above, and it is not configurable |
-| `toss()`, `retract()`, `go_home()` | retract after the throw, or on request | **compliant**, always |
-| `open_gripper()` | gripper only, arm held in place | **compliant** (streamed `execute_action`) |
-| `stop()` | halt | the onboard controller's Stop, and the base's target set to where it is |
-
-Driving the base is separate: the base server's own 10 Hz loop, with no arm involved.
-
-**Oddities: read before you build on these**
+### Oddities: read before you build on these
 
 - **Calibrated to one room.** The configs hardcode what we measured on 2026-10-20: the
   barrier tape, the bin's two spots, the home/toss pose, the camera extrinsics and the
   bin's colour mask. Re-measure `conf/` (`same_side_practice.yaml`,
   `toss_cycles.yaml`, `skill_server.yaml`, `conf/lab`, the calibration files) before
   trusting the localizer or any toss pose anywhere else.
+- **The two entry points pick different controllers.** `skill_server.yaml` picks with
+  **angular**, while `toss_cycles.yaml` and the code default use **compliant**. The
+  same `pick()` therefore moves differently depending on how it was launched.
+- **Joint readings freeze under the angular controller.** While the torque loop is
+  released, the arm server's joint reading is frozen at the moment of release. Seed IK
+  from the mover's own record, not from `get_arm_state()`. In run 10, an IK seeded
+  from the frozen reading flipped branch.
 - **Toss parameters have hard limits.** `real_toss_bounds` allows a standoff of
   0.9–1.45 m, a speed of 100–140 deg/s and a release of 500–850 ms. Anything outside
   them **raises `ValueError` before moving**. So does a toss pose across the barrier,
@@ -137,17 +175,12 @@ Driving the base is separate: the base server's own 10 Hz loop, with no arm invo
   raises `RuntimeError("SkillStopped: ...")`. They are builtins so that a client
   without `prpl_tidybot` can unpickle them, so match on the message prefix. Ctrl-C in
   the client sends `stop()` on a fresh connection.
-- **Joint readings freeze under the angular controller.** While the torque loop is
-  released, the arm server's joint reading is frozen at the moment of release. Seed IK
-  from the mover's own record, not from `get_arm_state()`. In run 10, an IK seeded
-  from the frozen reading flipped branch.
 - **Some methods are not served over RPC.** `place(x, y)`, `toss_at(pose, ...)` and
   `close()` exist in-process only. The RPC `pick()` takes no `max_attempts`; it uses
   the configured value.
-- **Only one entry point asks for confirmation.** `toss_cycles.py mode=real` asks on
-  stdin before **every** action. The skill server never prompts
-  (`interactive: false`), so whatever calls it has to be safe on its own. That is one
-  more reason to have a human at the robot.
+- **The skill server never asks for confirmation** (`interactive: false`), so whatever
+  calls it has to be safe on its own. That is one more reason to have a human at the
+  robot.
 - **Install from the lock.** Use `uv.lock` / `requirements-frozen.txt`, which pin the
   robot servers' packages to the set that reproduces October's toss timing.
 - **`go_home()` is not a reset.** It retracts and drives to the home pose. A human
